@@ -1,0 +1,29 @@
+name: Build Sheng
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install pyinstaller
+      - name: Restore icon
+        run: |
+          python -c "import base64; open('icon.ico','wb').write(base64.b64decode(open('icon.ico.b64').read()))"
+          python -c "from PIL import Image; Image.open('icon.ico').save('icon.png')"
+      - name: Selftest
+        run: python sheng.py --selftest
+      - name: Build exe
+        run: pyinstaller --onefile --windowed --name Sheng --icon icon.ico --add-data "icon.png;." --add-data "icon.ico;." sheng.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Sheng-windows
+          path: dist/Sheng.exe
