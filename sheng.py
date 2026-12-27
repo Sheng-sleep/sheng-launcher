@@ -16,18 +16,24 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 import uuid
 import zipfile
 from pathlib import Path
 
 APP_NAME = "Sheng"
-APP_VERSION = "0.3.1"
+APP_VERSION = "0.4.0"
 MANIFEST_URL = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
 ASSETS_BASE = "https://resources.download.minecraft.net"
 ADOPTIUM_URL = "https://adoptium.net/zh-CN/temurin/releases/"
+ADOPTIUM_API = "https://api.adoptium.net/v3/assets/latest/{major}/hotspot"
+MODRINTH_API = "https://api.modrinth.com/v2"
+FABRIC_META = "https://meta.fabricmc.net/v2"
+USER_AGENT = f"Sheng/{APP_VERSION} (Minecraft launcher)"
 
 # ---------- 路径 ----------
 if getattr(sys, "frozen", False):
@@ -39,6 +45,9 @@ VERSIONS_DIR = DATA_DIR / "versions"
 LIBRARIES_DIR = DATA_DIR / "libraries"
 ASSETS_DIR = DATA_DIR / "assets"
 CONFIG_PATH = DATA_DIR / "config.json"
+RUNTIME_DIR = DATA_DIR / "runtime"
+MODS_DIR = DATA_DIR / "mods"
+SHADERPACKS_DIR = DATA_DIR / "shaderpacks"
 
 
 def resource_path(name):
@@ -49,13 +58,13 @@ def resource_path(name):
 
 
 def ensure_dirs():
-    for d in (DATA_DIR, VERSIONS_DIR, LIBRARIES_DIR, ASSETS_DIR):
+    for d in (DATA_DIR, VERSIONS_DIR, LIBRARIES_DIR, ASSETS_DIR, RUNTIME_DIR, MODS_DIR, SHADERPACKS_DIR):
         d.mkdir(parents=True, exist_ok=True)
 
 
 # ---------- 网络 ----------
 def http_get(url, timeout=30):
-    req = urllib.request.Request(url, headers={"User-Agent": f"Sheng/{APP_VERSION}"})
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read()
 
@@ -82,7 +91,7 @@ def download_file(url, dest, sha1=None, retries=3):
     tmp = dest.with_suffix(dest.suffix + ".part")
     for attempt in range(retries):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": f"Sheng/{APP_VERSION}"})
+            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
             with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
                 shutil.copyfileobj(r, f, 1 << 20)
             if sha1 and sha1_of(tmp) != sha1:
@@ -126,8 +135,17 @@ def installed_versions():
     ensure_dirs()
     out = set()
     for d in VERSIONS_DIR.iterdir():
-        if d.is_dir() and (d / f"{d.name}.json").exists() and (d / f"{d.name}.jar").exists():
+        if not d.is_dir() or not (d / f"{d.name}.json").exists():
+            continue
+        if (d / f"{d.name}.jar").exists():
             out.add(d.name)
+        else:
+            try:
+                parent = json.loads((d / f"{d.name}.json").read_text(encoding="utf-8")).get("inheritsFrom")
+            except Exception:
+                parent = None
+            if parent and (VERSIONS_DIR / parent / f"{parent}.jar").exists():
+                out.add(d.name)
     return out
 
 
@@ -177,6 +195,10 @@ def build_download_plan(vjson):
         artifact = downloads.get("artifact")
         if artifact:
             files.append((artifact["url"], LIBRARIES_DIR / artifact["path"], artifact.get("sha1")))
+        elif lib.get("url") and lib.get("name"):
+            mp = maven_path(lib["name"])
+            if mp:
+                files.append((lib["url"].rstrip("/") + "/" + mp, LIBRARIES_DIR / mp, None))
         # natives classifier（旧式）
         natives_map = lib.get("natives", {})
         classifier_key = natives_map.get(os_name())
@@ -209,6 +231,230 @@ def asset_objects(index_id):
         h = obj["hash"]
         files.append((f"{ASSETS_BASE}/{h[:2]}/{h}", ASSETS_DIR / "objects" / h[:2] / h, h))
     return files
+
+
+
+def maven_path(name):
+    """group:artifact:version[:classifier] -> maven 仓库相对路径。"""
+    parts = name.split(":")
+    if len(parts) < 3:
+        return None
+    group, artifact, version = parts[0], parts[1], parts[2]
+    classifier = f"-{parts[3]}" if len(parts) > 3 else ""
+    return f"{group.replace('.', '/')}/{artifact}/{version}/{artifact}-{version}{classifier}.jar"
+
+
+def download_with_progress(url, dest, log, progress, label):
+    """流式下载大文件（Java 包），带进度。返回 True/False。"""
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            total = int(r.headers.get("Content-Length") or 0)
+            done = 0
+            with open(tmp, "wb") as f:
+                while True:
+                    chunk = r.read(1 << 20)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    done += len(chunk)
+                    if total:
+                        progress(done, total, f"{label} {done // 1048576}/{total // 1048576} MB")
+        tmp.replace(dest)
+        return True
+    except Exception as e:
+        tmp.unlink(missing_ok=True)
+        log(f"下载失败：{e}")
+        return False
+
+
+# ---------- 自动 Java（Adoptium Temurin JRE）----------
+def required_java_major(vjson):
+    return (vjson or {}).get("javaVersion", {}).get("majorVersion") or 21
+
+
+def adoptium_jre(major):
+    """查询 Adoptium API，返回 (zip_url, sha256, semver)。"""
+    os_ = {"windows": "windows", "osx": "mac", "linux": "linux"}.get(os_name(), "windows")
+    arch = "x64" if platform.machine().lower() in ("amd64", "x86_64", "x64") else "aarch64"
+    url = (ADOPTIUM_API.format(major=major) +
+           f"?architecture={arch}&image_type=jre&os={os_}&vendor=eclipse")
+    data = http_get_json(url)
+    if not data:
+        raise RuntimeError(f"Adoptium 没有 Java {major} 的 JRE 包")
+    pkg = data[0]["binary"]["package"]
+    return pkg["link"], pkg.get("checksum"), data[0].get("version", {}).get("semver", str(major))
+
+
+def local_java(major):
+    """已下载的对应版本 Java 路径，没有返回 ''。"""
+    exe = "javaw.exe" if os_name() == "windows" else "java"
+    base = RUNTIME_DIR / f"java-{major}"
+    if base.exists():
+        for cand in sorted(base.rglob(exe)):
+            if cand.parent.name == "bin":
+                v, m = java_version_of(cand)
+                if m == major:
+                    return str(cand)
+    return ""
+
+
+def ensure_java(major, log, progress):
+    """确保有 Java {major}：本地已下载直接用，否则从 Adoptium 下载解压。返回 java 路径。"""
+    have = local_java(major)
+    if have:
+        log(f"已有本地 Java {major}：{have}")
+        return have
+    log(f"正在查询 Adoptium 的 Java {major}（对应当前游戏版本）…")
+    link, sha256, semver = adoptium_jre(major)
+    log(f"下载 Temurin JRE {semver}（约 40-60 MB，国内网络可能较慢，请耐心等待）…")
+    zip_path = RUNTIME_DIR / f"temurin-{major}.zip"
+    if not download_with_progress(link, zip_path, log, progress, f"下载 Java {major}"):
+        raise RuntimeError("Java 下载失败，请检查网络后重试（也可手动安装后在设置里选路径）")
+    if sha256:
+        h = hashlib.sha256()
+        with open(zip_path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        if h.hexdigest() != sha256:
+            zip_path.unlink(missing_ok=True)
+            raise RuntimeError("Java 包校验失败，请重试")
+    dest = RUNTIME_DIR / f"java-{major}"
+    log("解压 Java …")
+    if zipfile.is_zipfile(zip_path):
+        with zipfile.ZipFile(zip_path) as z:
+            for name in z.namelist():
+                target = (dest / name).resolve()
+                if not str(target).startswith(str(dest.resolve())):
+                    continue
+                z.extract(name, dest)
+    else:  # Linux/mac 的 tar.gz
+        with tarfile.open(zip_path) as t:
+            for member in t.getmembers():
+                target = (dest / member.name).resolve()
+                if str(target).startswith(str(dest.resolve())):
+                    t.extract(member, dest)
+    zip_path.unlink(missing_ok=True)
+    path = local_java(major)
+    if not path:
+        raise RuntimeError("Java 解压后未找到可执行文件")
+    v, m = java_version_of(path)
+    log(f"Java {v} 已就绪 ✅ {path}")
+    return path
+
+
+# ---------- Fabric Loader ----------
+def fabric_latest_loader(game_version):
+    data = http_get_json(f"{FABRIC_META}/versions/loader/{urllib.parse.quote(game_version)}")
+    if not data:
+        raise RuntimeError(f"Fabric 不支持游戏版本 {game_version}")
+    for item in data:
+        if item["loader"].get("stable"):
+            return item["loader"]["version"]
+    return data[0]["loader"]["version"]
+
+
+def install_fabric(game_version, log, progress):
+    """安装 Fabric Loader，返回 fabric 版本 id（如 fabric-loader-0.16.14-1.21.1）。"""
+    loader = fabric_latest_loader(game_version)
+    fid = f"fabric-loader-{loader}-{game_version}"
+    fdir = VERSIONS_DIR / fid
+    fjson_path = fdir / f"{fid}.json"
+    if fjson_path.exists() and fid in installed_versions():
+        log(f"Fabric 已安装：{fid}")
+        return fid
+    log(f"安装 Fabric Loader {loader}（游戏 {game_version}）…")
+    profile = http_get_json(f"{FABRIC_META}/versions/loader/{urllib.parse.quote(game_version)}/{loader}/profile/json")
+    fdir.mkdir(parents=True, exist_ok=True)
+    fjson_path.write_text(json.dumps(profile, ensure_ascii=False, indent=2), encoding="utf-8")
+    files, _ = build_download_plan(profile)
+    for i, (url, dest, sha) in enumerate(files, 1):
+        if not download_file(url, dest, sha):
+            raise RuntimeError(f"Fabric 库下载失败：{url}")
+        progress(i, len(files), f"Fabric 库 {i}/{len(files)}")
+    log(f"Fabric 安装完成 ✅ {fid}")
+    return fid
+
+
+def merge_vjson(vid):
+    """读版本 json，处理 inheritsFrom（Fabric）：合并 libraries/arguments。"""
+    vjson = load_vjson(vid)
+    parent_id = vjson.get("inheritsFrom")
+    if not parent_id:
+        return vjson
+    parent = load_vjson(parent_id)
+    merged = dict(parent)
+    merged.update({k: v for k, v in vjson.items() if k not in ("libraries", "arguments")})
+    # libraries：子优先，按 group:artifact 去重
+    seen, libs = set(), []
+    for lib in vjson.get("libraries", []) + parent.get("libraries", []):
+        key = ":".join(lib.get("name", "").split(":")[:2]) or id(lib)
+        if key in seen:
+            continue
+        seen.add(key)
+        libs.append(lib)
+    merged["libraries"] = libs
+    args = {"jvm": [], "game": []}
+    for src in (parent.get("arguments", {}), vjson.get("arguments", {})):
+        for k in ("jvm", "game"):
+            args[k] += src.get(k, [])
+    if args["jvm"] or args["game"]:
+        merged["arguments"] = args
+    merged["_jar_id"] = parent_id
+    merged["_base_version"] = parent_id
+    return merged
+
+
+# ---------- Modrinth（Mod / 光影）----------
+def modrinth_search(query, project_type, game_version, limit=20):
+    facets = [["versions:" + game_version], ["project_type:" + project_type]]
+    if project_type == "mod":
+        facets.append(["categories:fabric"])
+    params = urllib.parse.urlencode({
+        "query": query, "limit": limit,
+        "index": "relevance" if query else "downloads",
+        "facets": json.dumps(facets)})
+    return http_get_json(f"{MODRINTH_API}/search?{params}").get("hits", [])
+
+
+def modrinth_best_version(project_id, game_version, loaders=None):
+    params = {"game_versions": json.dumps([game_version])}
+    if loaders:
+        params["loaders"] = json.dumps(loaders)
+    data = http_get_json(f"{MODRINTH_API}/project/{project_id}/version?" +
+                         urllib.parse.urlencode(params))
+    return data[0] if data else None
+
+
+def install_modrinth_project(project_id, game_version, kind, log, progress, seen=None):
+    """kind: mod / shader。下载主文件 + 必需依赖。返回文件名。"""
+    seen = seen if seen is not None else set()
+    if project_id in seen:
+        return None
+    seen.add(project_id)
+    loaders = ["fabric"] if kind == "mod" else None
+    ver = modrinth_best_version(project_id, game_version, loaders)
+    if not ver:
+        raise RuntimeError(f"该项目没有适配 {game_version} 的版本")
+    for dep in ver.get("dependencies", []):
+        if dep.get("dependency_type") == "required" and dep.get("project_id"):
+            log(f"  下载必需依赖 {dep['project_id']} …")
+            install_modrinth_project(dep["project_id"], game_version, "mod", log, progress, seen)
+    files = ver.get("files", [])
+    primary = next((f for f in files if f.get("primary")), files[0] if files else None)
+    if not primary:
+        raise RuntimeError("该版本没有可下载文件")
+    dest_dir = MODS_DIR if kind == "mod" else SHADERPACKS_DIR
+    dest = dest_dir / primary["filename"]
+    sha1 = primary.get("hashes", {}).get("sha1")
+    log(f"下载 {primary['filename']}（{ver['version_number']}）…")
+    if not download_file(primary["url"], dest, sha1):
+        raise RuntimeError(f"{primary['filename']} 下载失败，请重试")
+    log(f"已安装 ✅ {primary['filename']} → {dest_dir.name}/")
+    return primary["filename"]
 
 
 # ---------- Java 检测 ----------
@@ -275,7 +521,12 @@ def classpath_of(vjson):
         artifact = lib.get("downloads", {}).get("artifact")
         if artifact:
             paths.append(str(LIBRARIES_DIR / artifact["path"]))
-    paths.append(str(VERSIONS_DIR / vjson["id"] / f"{vjson['id']}.jar"))
+        elif lib.get("url") and lib.get("name"):
+            mp = maven_path(lib["name"])
+            if mp:
+                paths.append(str(LIBRARIES_DIR / mp))
+    jar_id = vjson.get("_jar_id", vjson["id"])
+    paths.append(str(VERSIONS_DIR / jar_id / f"{jar_id}.jar"))
     return os.pathsep.join(paths)
 
 
@@ -574,11 +825,13 @@ def run_gui():
         return b
 
     place(small_btn("⬇ 安装 / 修复", lambda: on_install()), 40, 446, 118, 34)
-    place(small_btn("⚙ 设置", lambda: open_settings()), 171, 446, 118, 34)
+    place(small_btn("🧩 Mod / 光影", lambda: open_mods()), 171, 446, 118, 34)
     log_btn = small_btn("日志 ▾", lambda: toggle_log())
     place(log_btn, 302, 446, 118, 34)
+    place(small_btn("☕ 自动下载 Java", lambda: on_auto_java()), 40, 488, 186, 34)
+    place(small_btn("⚙ 设置", lambda: open_settings()), 234, 488, 186, 34)
 
-    place(label("联机功能后续接入 EasyTier · 正版登录即将推出", F_SMALL, C_FAINT), 0, 494, 460, 18)
+    place(label("联机功能后续接入 EasyTier · 正版登录即将推出", F_SMALL, C_FAINT), 0, 534, 460, 18)
 
     # 日志（默认收起）
     log_frame = tk.Frame(root, bg=C_CARD_BG)
@@ -614,7 +867,7 @@ def run_gui():
         if w < 50:
             return
         cw = 460
-        ch = 640 if log_open["on"] else 540
+        ch = 690 if log_open["on"] else 566
         ch = min(ch, h - 24)
         cx, cy = (w - cw) // 2, max((h - ch) // 2, 8)
         state["card"] = (cx, cy, cw, ch)
@@ -635,7 +888,7 @@ def run_gui():
                 kw["height"] = hh
             wd.place(**kw)
         if log_open["on"]:
-            log_frame.place(x=cx + 40, y=cy + 522, width=380, height=max(ch - 540, 60))
+            log_frame.place(x=cx + 40, y=cy + 560, width=380, height=max(ch - 576, 60))
         else:
             log_frame.place_forget()
     root.bind("<Configure>", layout)
@@ -660,6 +913,12 @@ def run_gui():
             lab = v["id"] + ("   ● 已安装" if v["id"] in installed else "")
             entries_by_label[lab] = v
             labels.append(lab)
+        for vid in sorted(installed):
+            if vid.startswith("fabric-loader-"):
+                lab = vid + "   ● Fabric"
+                entries_by_label[lab] = {"id": vid, "type": "fabric",
+                                          "base": vid.rsplit("-", 1)[-1], "url": "", "sha1": None}
+                labels.append(lab)
         version_box.config(values=labels)
         target = cfg.get("version") or manifest.get("latest", {}).get("release")
         for lab in labels:
@@ -693,7 +952,7 @@ def run_gui():
                 vjson = install_version(entry, log, on_progress)
                 root.after(0, refresh_versions)
                 if then_launch:
-                    launch_game(vjson)
+                    launch_game(merge_vjson(entry["id"]))
             except Exception as e:
                 log(f"❌ {e}")
             finally:
@@ -702,18 +961,67 @@ def run_gui():
         set_busy(True)
         threading.Thread(target=work, daemon=True).start()
 
+    def base_version():
+        e = selected_entry()
+        if not e:
+            return None
+        return e.get("base") or e["id"]
+
+    def needed_java_major():
+        e = selected_entry()
+        if e and e["id"] in installed_versions():
+            try:
+                return required_java_major(merge_vjson(e["id"]))
+            except Exception:
+                pass
+        if e and e.get("url"):
+            try:
+                return required_java_major(http_get_json(e["url"]))
+            except Exception:
+                pass
+        return 21
+
+    def on_auto_java():
+        if busy["on"]:
+            return
+        def work():
+            try:
+                major = needed_java_major()
+                log(f"当前游戏版本需要 Java {major}，开始自动下载对应版本…")
+                path = ensure_java(major, log, on_progress)
+                root.after(0, lambda: (java_var.set(path), save_cfg()))
+            except Exception as ex:
+                log(f"❌ {ex}")
+            finally:
+                root.after(0, lambda: set_busy(False))
+                root.after(0, lambda: progress_label.config(text=""))
+        set_busy(True)
+        if not log_open["on"]:
+            toggle_log()
+        threading.Thread(target=work, daemon=True).start()
+
     def launch_game(vjson):
+        need = required_java_major(vjson)
         java_path = java_var.get().strip()
-        if not java_path:
-            log("❌ 未找到 Java，请在设置里选择 Java 路径。")
-            log(f"   下载（Adoptium Temurin）：{ADOPTIUM_URL}")
+        v, major = java_version_of(java_path) if java_path else (None, None)
+        if not java_path or not major or major < need:
+            # 自动下载对应版本 Java 后再启动
+            def work():
+                try:
+                    log(f"未找到合适的 Java（需要 {need}），自动下载中…")
+                    path = ensure_java(need, log, on_progress)
+                    root.after(0, lambda: (java_var.set(path), save_cfg()))
+                    launch_game(vjson)
+                except Exception as ex:
+                    log(f"❌ {ex}")
+                finally:
+                    root.after(0, lambda: set_busy(False))
+                    root.after(0, lambda: progress_label.config(text=""))
+            set_busy(True)
             if not log_open["on"]:
                 toggle_log()
+            threading.Thread(target=work, daemon=True).start()
             return
-        need = vjson.get("javaVersion", {}).get("majorVersion")
-        v, major = java_version_of(java_path)
-        if need and major and major < need:
-            log(f"⚠ 该版本需要 Java {need}，当前 Java {major}，可能启动失败")
         cmd, natives_dir = build_launch_command(vjson, java_path,
                                                 username_var.get().strip() or "Sheng", int(mem_var.get()))
         _, natives = build_download_plan(vjson)
@@ -734,6 +1042,9 @@ def run_gui():
         e = selected_entry()
         if e and not busy["on"]:
             save_cfg()
+            if e["type"] == "fabric":
+                log("Fabric 已安装，如需修复请重新在 Mod / 光影里安装任意 Mod。")
+                return
             do_install(e)
 
     def on_launch():
@@ -743,18 +1054,150 @@ def run_gui():
         save_cfg()
         if e["id"] in installed_versions():
             try:
-                launch_game(load_vjson(e["id"]))
+                launch_game(merge_vjson(e["id"]))
             except Exception as ex:
                 log(f"❌ {ex}")
         else:
             log(f"版本 {e['id']} 未安装，先自动安装…")
             do_install(e, then_launch=True)
 
+
+    # ---------- Mod / 光影窗口（Modrinth）----------
+    def open_mods():
+        gv = base_version()
+        if not gv:
+            log("请先等版本列表加载完成再打开 Mod / 光影")
+            return
+        win = tk.Toplevel(root)
+        win.title(f"sheng — Mod / 光影（游戏 {gv}）")
+        win.geometry("780x580")
+        win.configure(bg=C_CARD_BG)
+        win.transient(root)
+        kind_var = tk.StringVar(value="mod")
+        query_var = tk.StringVar()
+        hits = {"list": []}
+        tk.Label(win, text=f"Mod / 光影 · 当前游戏版本 {gv}", font=(FONT, 15, "bold"),
+                 fg=C_TEXT, bg=C_CARD_BG).place(x=28, y=20)
+        tk.Label(win, text="来源 Modrinth 官方 API · Mod 自动装 Fabric，光影自动装 Iris",
+                 font=F_SMALL, fg=C_FAINT, bg=C_CARD_BG).place(x=28, y=52)
+        tk.Entry(win, textvariable=query_var, font=F_BODY, bg=C_FIELD, fg=C_TEXT, bd=0,
+                 insertbackground=C_TEXT, highlightthickness=1, highlightbackground=C_EDGE,
+                 highlightcolor=C_ACCENT).place(x=28, y=82, width=420, height=36)
+        def m_btn(text, cmd, x, y, w=110, h=36):
+            b = tk.Button(win, text=text, font=F_SMALL, bg=C_BTN, fg=C_TEXT, bd=0, relief="flat",
+                          activebackground=C_BTN_ACTIVE, activeforeground=C_TEXT,
+                          cursor="hand2", command=cmd)
+            b.place(x=x, y=y, width=w, height=h)
+            return b
+        for txt, val, x in (("🧩 Mod", "mod", 462), ("✨ 光影", "shader", 576)):
+            tk.Radiobutton(win, text=txt, value=val, variable=kind_var, font=F_BODY, fg=C_TEXT,
+                           bg=C_CARD_BG, selectcolor=C_FIELD, activebackground=C_CARD_BG,
+                           activeforeground=C_TEXT, command=lambda: do_search()).place(x=x, y=86)
+        list_frame = tk.Frame(win, bg=C_CARD_BG)
+        list_frame.place(x=28, y=132, width=724, height=300)
+        sb = tk.Scrollbar(list_frame, troughcolor=C_FIELD, bg=C_EDGE, activebackground=C_ACCENT)
+        sb.pack(side="right", fill="y")
+        lst = tk.Listbox(list_frame, font=F_BODY, bg=C_FIELD, fg=C_TEXT, bd=0,
+                         highlightthickness=1, highlightbackground=C_EDGE,
+                         selectbackground=C_BTN_ACTIVE, selectforeground=C_TEXT,
+                         yscrollcommand=sb.set, activestyle="none")
+        lst.pack(side="left", fill="both", expand=True)
+        sb.config(command=lst.yview)
+        detail = tk.Label(win, text="点「搜索」或直接看热门推荐，选中后点安装。",
+                          font=F_SMALL, fg=C_SUB, bg=C_CARD_BG, anchor="nw",
+                          justify="left", wraplength=724)
+        detail.place(x=28, y=444, width=724, height=56)
+        status = tk.Label(win, text="", font=F_SMALL, fg=C_SUB, bg=C_CARD_BG, anchor="w")
+        status.place(x=28, y=506, width=560, height=20)
+
+        def fmt_downloads(n):
+            return f"{n/1000000:.1f}M" if n >= 1000000 else (f"{n/1000:.0f}K" if n >= 1000 else str(n))
+        def do_search():
+            q, kind = query_var.get().strip(), kind_var.get()
+            status.config(text="搜索中…")
+            lst.delete(0, "end")
+            def work():
+                try:
+                    found = modrinth_search(q, kind, gv)
+                    def show():
+                        hits["list"] = found
+                        lst.delete(0, "end")
+                        for h in found:
+                            lst.insert("end", f"{h['title']}   ⬇ {fmt_downloads(h.get('downloads',0))}   {h.get('description','')[:52]}")
+                        status.config(text=f"找到 {len(found)} 个（已按游戏 {gv} 过滤）" if found
+                                      else f"没找到适配 {gv} 的，换个关键词试试")
+                    root.after(0, show)
+                except Exception as e:
+                    root.after(0, lambda: status.config(text=f"❌ 搜索失败：{e}"))
+            threading.Thread(target=work, daemon=True).start()
+        def on_select(event=None):
+            sel = lst.curselection()
+            if sel and sel[0] < len(hits["list"]):
+                h = hits["list"][sel[0]]
+                detail.config(text=f"{h['title']}（⬇ {fmt_downloads(h.get('downloads',0))}）\n{h.get('description','')}")
+        lst.bind("<<ListboxSelect>>", on_select)
+        lst.bind("<Double-Button-1>", lambda e: do_install_project())
+        m_btn("🔍 搜索", do_search, 690, 82, 62)
+        query_entry = win.winfo_children()[2]
+        query_entry.bind("<Return>", lambda e: do_search())
+
+        def do_install_project():
+            sel = lst.curselection()
+            if not sel or busy["on"]:
+                status.config(text="先选中一个再安装" if not sel else "正忙，等一下")
+                return
+            h = hits["list"][sel[0]]
+            kind = kind_var.get()
+            def work():
+                try:
+                    # 前提：原版已安装 + Fabric
+                    entry = next((v for v in manifest.get("versions", []) if v["id"] == gv), None)
+                    if gv not in installed_versions():
+                        if not entry:
+                            raise RuntimeError(f"版本 {gv} 不在清单里")
+                        log(f"先安装原版 {gv} …")
+                        install_version(entry, log, on_progress)
+                    fid = install_fabric(gv, log, on_progress)
+                    if kind == "shader":
+                        log("光影需要 Iris，自动安装中…")
+                        install_modrinth_project("YL57xq9U", gv, "mod", log, on_progress)
+                    install_modrinth_project(h["project_id"], gv, kind, log, on_progress)
+                    if kind == "shader":
+                        log("光影已放进 shaderpacks/，进游戏后：选项 → 视频设置 → 光影包，选中启用。")
+                    else:
+                        log(f"Mod 已放进 mods/。启动时请选版本列表里的 {fid}（Fabric）。")
+                    def done():
+                        status.config(text=f"✅ {h['title']} 安装完成")
+                        refresh_versions()
+                        for lab in entries_by_label:
+                            if lab.startswith(fid):
+                                version_var.set(lab)
+                                save_cfg()
+                                break
+                    root.after(0, done)
+                except Exception as e:
+                    log(f"❌ {e}")
+                    root.after(0, lambda: status.config(text=f"❌ {e}"))
+                finally:
+                    root.after(0, lambda: set_busy(False))
+                    root.after(0, lambda: progress_label.config(text=""))
+            set_busy(True)
+            if not log_open["on"]:
+                toggle_log()
+            status.config(text=f"安装 {h['title']} 中，看主窗口日志…")
+            threading.Thread(target=work, daemon=True).start()
+        install_btn = tk.Button(win, text="⬇ 安装选中", font=(FONT, 12, "bold"), bg=C_ACCENT,
+                                fg="#ffffff", bd=0, relief="flat", activebackground=C_ACCENT_PRESS,
+                                activeforeground="#ffffff", cursor="hand2",
+                                command=do_install_project)
+        install_btn.place(x=606, y=500, width=146, height=44)
+        do_search()
+
     # ---------- 设置弹窗 ----------
     def open_settings():
         win = tk.Toplevel(root)
         win.title("sheng 设置")
-        win.geometry("460x520")
+        win.geometry("460x556")
         win.configure(bg=C_CARD_BG)
         win.transient(root)
         win.grab_set()
@@ -787,18 +1230,22 @@ def run_gui():
                 v, major = java_version_of(p)
                 java_info.config(text=f"Java {v}（大版本 {major}）" if v else "⚠ 该路径无法运行")
             else:
-                java_info.config(text=f"未检测到 Java，下载：{ADOPTIUM_URL}")
+                java_info.config(text="未检测到 Java，点右边「自动下载」即可一键装好")
         refresh_java_info()
+        def auto_java_from_settings():
+            win.destroy()
+            on_auto_java()
+        s_btn("☕ 自动下载 Java", auto_java_from_settings, 300, 104, 132)
 
-        s_label("分配内存", 122)
+        s_label("分配内存", 152)
         mem_lab = tk.Label(win, text=f"{mem_var.get()} GB", font=F_BODY, fg=C_TEXT, bg=C_CARD_BG)
-        mem_lab.place(x=380, y=118)
+        mem_lab.place(x=380, y=148)
         tk.Scale(win, from_=1, to=8, orient="horizontal", variable=mem_var, showvalue=False,
                  bg=C_CARD_BG, fg=C_TEXT, troughcolor=C_FIELD, highlightthickness=0, bd=0,
                  sliderrelief="flat", activebackground=C_ACCENT,
-                 command=lambda v: mem_lab.config(text=f"{int(float(v))} GB")).place(x=28, y=144, width=340)
+                 command=lambda v: mem_lab.config(text=f"{int(float(v))} GB")).place(x=28, y=174, width=340)
 
-        s_label("背景图片", 196)
+        s_label("背景图片", 226)
         def change_bg():
             p = filedialog.askopenfilename(parent=win, title="选择背景图片",
                                            filetypes=[("图片", "*.png *.jpg *.jpeg *.bmp *.webp"),
@@ -818,26 +1265,26 @@ def run_gui():
             save_config(cfg)
             layout()
             log("已恢复默认天空背景")
-        s_btn("🖼 更换背景", change_bg, 28, 218, 150)
-        s_btn("恢复默认天空", reset_bg, 190, 218, 150)
+        s_btn("🖼 更换背景", change_bg, 28, 248, 150)
+        s_btn("恢复默认天空", reset_bg, 190, 248, 150)
 
         tk.Checkbutton(win, text="版本列表显示快照", variable=show_snap, font=F_SMALL, fg=C_TEXT,
                        bg=C_CARD_BG, selectcolor=C_FIELD, activebackground=C_CARD_BG,
                        activeforeground=C_TEXT,
-                       command=lambda: (refresh_versions(), save_cfg())).place(x=28, y=272)
+                       command=lambda: (refresh_versions(), save_cfg())).place(x=28, y=302)
 
-        s_label("账号", 314)
-        s_btn("正版登录（即将推出）", lambda: None, 28, 336, 190, state_="disabled")
-        s_label("正版登录需要微软应用授权，后续版本接入；现在使用离线模式。", 378, C_FAINT)
+        s_label("账号", 344)
+        s_btn("正版登录（即将推出）", lambda: None, 28, 366, 190, state_="disabled")
+        s_label("正版登录需要微软应用授权，后续版本接入；现在使用离线模式。", 408, C_FAINT)
 
-        s_label("联机", 410)
-        s_label("局域网联机后续接入 EasyTier：一键开房、输房间码和朋友联机。", 432, C_FAINT)
-        s_label("现在可在同一局域网内用游戏自带的「对局域网开放」。", 452, C_FAINT)
+        s_label("联机", 440)
+        s_label("局域网联机后续接入 EasyTier：一键开房、输房间码和朋友联机。", 462, C_FAINT)
+        s_label("现在可在同一局域网内用游戏自带的「对局域网开放」。", 482, C_FAINT)
 
         def close():
             save_cfg()
             win.destroy()
-        s_btn("保存并关闭", close, 300, 466, 132)
+        s_btn("保存并关闭", close, 300, 502, 132)
         win.protocol("WM_DELETE_WINDOW", close)
 
     # ---------- 初始化 ----------
@@ -849,7 +1296,7 @@ def run_gui():
             java_var.set(p)
             log(f"检测到 Java {v}：{p}")
         else:
-            log(f"未检测到 Java，启动前请安装：{ADOPTIUM_URL}")
+            log("未检测到 Java：点「☕ 自动下载 Java」或直接启动游戏，会自动下载对应版本")
 
     def load_manifest():
         try:
@@ -866,6 +1313,8 @@ def run_gui():
 
     root.protocol("WM_DELETE_WINDOW", lambda: (save_cfg(), root.destroy()))
     root.after(50, layout)
+    if os.environ.get("SHENG_OPEN_MODS"):
+        root.after(2500, open_mods)
     root.mainloop()
 
 
@@ -884,6 +1333,18 @@ if __name__ == "__main__":
         cmd, _ = build_launch_command(vjson, "java", "Sheng", 4)
         print("launch cmd head:", cmd[:8])
         print("offline uuid Sheng:", offline_uuid("Sheng"))
+        print("required java:", required_java_major(vjson))
+        for major in (21, 8):
+            link, sha, semver = adoptium_jre(major)
+            print(f"adoptium java{major}:", semver, link.rsplit("/", 1)[-1])
+        hits = modrinth_search("sodium", "mod", "1.21.1", limit=3)
+        print("modrinth mod search:", [h["title"] for h in hits])
+        shaders = modrinth_search("", "shader", "1.21.1", limit=3)
+        print("modrinth shader search:", [h["title"] for h in shaders])
+        loader = fabric_latest_loader("1.21.1")
+        print("fabric loader 1.21.1:", loader)
+        profile = http_get_json(f"{FABRIC_META}/versions/loader/1.21.1/{loader}/profile/json")
+        print("fabric profile:", profile["id"], profile["mainClass"], "libs:", len(profile["libraries"]))
         print("SELFTEST OK")
     else:
         run_gui()
