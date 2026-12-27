@@ -24,7 +24,7 @@ import zipfile
 from pathlib import Path
 
 APP_NAME = "Sheng"
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.3.1"
 MANIFEST_URL = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
 ASSETS_BASE = "https://resources.download.minecraft.net"
 ADOPTIUM_URL = "https://adoptium.net/zh-CN/temurin/releases/"
@@ -420,7 +420,7 @@ def run_gui():
     root.title("sheng — Minecraft 启动器")
     root.geometry("980x680")
     root.minsize(760, 600)
-    root.configure(bg="#bfe3ff")
+    root.configure(bg="#dff2ff")
     try:
         ico = resource_path("icon.ico")
         if os_name() == "windows" and ico.exists():
@@ -466,7 +466,7 @@ def run_gui():
             img = Image.blend(img, Image.new("RGB", (w, h), (235, 246, 255)), alpha)
             img = ImageEnhance.Brightness(img).enhance(1.04)
         else:
-            top, bot = (140, 205, 255), (226, 244, 255)  # 浅天蓝渐变
+            top, bot = (186, 229, 255), (243, 250, 255)  # 浅天蓝渐变
             img = Image.new("RGB", (w, h))
             d = ImageDraw.Draw(img, "RGBA")
             for i in range(h):
@@ -478,7 +478,7 @@ def run_gui():
             for gr, ga in ((mr + 34, 46), (mr + 20, 70), (mr + 10, 100)):
                 d.ellipse([mx - gr, my - gr, mx + gr, my + gr], fill=(255, 246, 200, ga))
             d.ellipse([mx - mr, my - mr, mx + mr, my + mr], fill=(255, 243, 196, 255))
-            d.ellipse([mx - mr + 17, my - mr - 4, mx + mr + 15, my + mr - 2], fill=(158, 213, 255, 255))
+            d.ellipse([mx - mr + 17, my - mr - 4, mx + mr + 15, my + mr - 2], fill=(196, 233, 255, 255))
             for cxr, cyr, cs in clouds:  # 白云
                 cx0, cy0 = cxr * w, cyr * h
                 for ox, oy, rr in ((-46, 8, 30), (0, -6, 42), (48, 8, 32), (0, 14, 46)):
@@ -625,7 +625,7 @@ def run_gui():
             bg.create_image(0, 0, anchor="nw", image=photo)
         except Exception:
             bg.delete("all")
-            bg.create_rectangle(0, 0, w, h, fill="#cfeaff", outline="")
+            bg.create_rectangle(0, 0, w, h, fill="#e8f6ff", outline="")
             bg.create_rectangle(cx, cy, cx + cw, cy + ch, fill=C_CARD_BG, outline=C_EDGE)
         for wd, dx, dy, ww, hh in widgets:
             kw = {"x": cx + dx, "y": cy + dy}
